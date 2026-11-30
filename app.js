@@ -415,6 +415,121 @@ async function loadRaidFile() {
 }
 const raidFileP = loadRaidFile();
 
+/* ---------- 자동 갱신: LeekDuck 기반 공개 데이터(ScrapedDuck)의 "현재 진행 중 레이드" ---------- */
+const LIVE_KEY = 'pc_live_v1';
+const LIVE_URLS = [
+  'https://raw.githubusercontent.com/bigfoott/ScrapedDuck/data/raids.min.json',
+  'https://cdn.jsdelivr.net/gh/bigfoott/ScrapedDuck@data/raids.min.json'
+];
+const EVENT_URLS = [
+  'https://raw.githubusercontent.com/bigfoott/ScrapedDuck/data/events.min.json',
+  'https://cdn.jsdelivr.net/gh/bigfoott/ScrapedDuck@data/events.min.json'
+];
+const RAID_EVT = ['raid-battles', 'raid-hour', 'raid-day', 'raid-weekend', 'elite-raids', 'max-battles', 'max-mondays'];
+let LIVE = {at: 0, list: [], events: [], ok: false, loading: false, err: '', unmatched: []};
+try { const c = JSON.parse(localStorage.getItem(LIVE_KEY) || 'null'); if (c && Array.isArray(c.list)) { LIVE.at = c.at; LIVE.list = c.list; LIVE.events = Array.isArray(c.events) ? c.events : []; } } catch (e) {}
+
+async function fetchJson(url, ms) {
+  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms);
+  try { const r = await fetch(url, {cache: 'no-store', signal: ac.signal}); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+  finally { clearTimeout(tm); }
+}
+async function fetchLive() {
+  LIVE.loading = true; LIVE.err = '';
+  if (typeof renderRaids === 'function') renderRaids();
+  let lastErr = '';
+  for (const u of LIVE_URLS) {
+    try {
+      const j = await fetchJson(u, 9000);
+      if (!Array.isArray(j) || !j.length) throw new Error('빈 데이터');
+      let ev = LIVE.events;
+      for (const eu of EVENT_URLS) {
+        try {
+          const ej = await fetchJson(eu, 9000);
+          if (Array.isArray(ej)) { ev = ej.filter(x => RAID_EVT.includes(x.eventType)); break; }
+        } catch (e2) { /* 날짜 보강은 실패해도 목록은 보여줘요 */ }
+      }
+      LIVE = Object.assign(LIVE, {at: Date.now(), list: j, events: ev, ok: true, loading: false, err: ''});
+      try { localStorage.setItem(LIVE_KEY, JSON.stringify({at: LIVE.at, list: j, events: ev})); } catch (e) {}
+      renderRaids(); return;
+    } catch (e) { lastErr = e.message || String(e); }
+  }
+  LIVE.loading = false; LIVE.ok = false;
+  LIVE.err = '불러오지 못했어요(' + lastErr + ')' + (LIVE.list.length ? ' · 마지막으로 받은 목록을 보여줘요.' : ' · 저장된 일정 파일을 보여줘요.');
+  renderRaids();
+}
+function liveTier(t, name) {
+  const x = (t || '') + ' ' + (name || '');
+  if (/mega/i.test(x)) return 'mega';
+  if (/shadow/i.test(x)) return 'shadow';
+  if (/5/.test(t || '')) return '5';
+  if (/3/.test(t || '')) return '3';
+  if (/1/.test(t || '')) return '1';
+  return 'etc';
+}
+function cleanBoss(n) {
+  let s = String(n || '').trim();
+  s = s.replace(/^(Mega|Primal|Shadow)\s+/i, '').replace(/\s*\(.*?\)\s*$/, '').replace(/\s+[XY]$/, '').replace(/^(Alolan|Galarian|Hisuian|Paldean)\s+/i, '');
+  return s.trim();
+}
+function liveToRaids() {
+  const out = [], bad = [];
+  LIVE.list.forEach(e => {
+    const base = cleanBoss(e.name);
+    const p = findByName(base);
+    if (!p) { bad.push(e.name); return; }
+    const tp = (e.types || []).map(t => String(t.name || t).toLowerCase()).filter(t => TYPES.includes(t));
+    const tier = liveTier(e.tier, e.name);
+    out.push({id: 'a-' + tier + '-' + p.id + '-' + norm(e.name).replace(/[^a-z0-9]/g, ''), pid: p.id, tier, auto: true,
+      label: norm(e.name) === norm(p.en) ? '' : e.name, types: tp.length ? tp : null, start: '', end: '', note: ''});
+  });
+  LIVE.unmatched = bad;
+  return out;
+}
+const evDate = x => {
+  if (!x) return '';
+  if (/Z$/.test(x)) { const d = new Date(x); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  return String(x).slice(0, 10);
+};
+function eventRaids() {
+  const out = [];
+  (LIVE.events || []).forEach(e => {
+    const bosses = (e.extraData && ((e.extraData.raidbattles && e.extraData.raidbattles.bosses) || e.extraData.bosses)) || [];
+    const start = evDate(e.start), end = evDate(e.end);
+    if (!start) return;
+    bosses.forEach(b => {
+      const p = findByName(cleanBoss(b.name));
+      if (!p) return;
+      const txt = (e.name || '') + ' ' + (e.heading || '') + ' ' + (b.name || '');
+      let tier = e.eventType === 'max-battles' || e.eventType === 'max-mondays' ? 'max' : (/mega/i.test(txt) ? 'mega' : /shadow/i.test(txt) ? 'shadow' : /5-?star|tier 5|legendary|five/i.test(txt) ? '5' : /3-?star|tier 3|three/i.test(txt) ? '3' : /1-?star|tier 1|one-?star/i.test(txt) ? '1' : (e.eventType === 'raid-hour' || e.eventType === 'raid-day' || e.eventType === 'elite-raids') ? '5' : 'etc');
+      out.push({id: 'e-' + tier + '-' + p.id + '-' + start, pid: p.id, tier, auto: true, label: norm(b.name) === norm(p.en) ? '' : b.name, types: null, start, end: end || start, note: e.name || ''});
+    });
+  });
+  return out;
+}
+function baseRaids() {
+  const file = RAIDFILE.raids || [], t = todayStr();
+  if (!DEX.length) return file;
+  const evs = eventRaids().filter(r => r.end >= t);
+  const near = (list, r) => list.find(x => x.pid === r.pid && x.tier === r.tier && x.end >= t);
+  if (!LIVE.list.length) {                       // 실시간 목록이 없으면: 이벤트(날짜 있음) + 저장 파일
+    const keys = new Set(evs.map(r => r.pid + '|' + r.tier));
+    return evs.concat(file.filter(x => !keys.has(x.pid + '|' + x.tier)));
+  }
+  const live = liveToRaids();
+  live.forEach(r => {
+    const f = near(evs.filter(x => x.start <= t), r) || near(file, r);
+    if (f) { r.start = f.start; r.end = f.end; r.note = f.note || ''; r.label = (f.custom ? '' : (file.includes(f) ? f.label : '')) || r.label; }
+  });
+  const keys = new Set(live.map(r => r.pid + '|' + r.tier));
+  const upcomingEv = evs.filter(x => x.start > t && !keys.has(x.pid + '|' + x.tier));
+  upcomingEv.forEach(r => keys.add(r.pid + '|' + r.tier));
+  return live.concat(upcomingEv, file.filter(x => x.start > t && !keys.has(x.pid + '|' + x.tier)));
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && DEX.length && !LIVE.loading && Date.now() - LIVE.at > 30 * 60 * 1000) fetchLive();
+});
+
 const pad2 = n => String(n).padStart(2, '0');
 function todayStr() { const d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
 const dayNum = s => { const [y, m, d] = s.split('-').map(Number); return Math.round(Date.UTC(y, m - 1, d) / 86400000); };
@@ -425,10 +540,10 @@ function raidStatus(r) {
   return {k: 'live', t: '진행 중'};
 }
 const md = s => s ? Number(s.slice(5, 7)) + '/' + Number(s.slice(8, 10)) : '?';
-const rangeText = r => (r.start === r.end || !r.end) ? md(r.start) : md(r.start) + ' ~ ' + md(r.end);
+const rangeText = r => !r.start ? '날짜 미상' : (r.start === r.end || !r.end) ? md(r.start) : md(r.start) + ' ~ ' + md(r.end);
 
 function allRaids() {
-  const file = (RAIDFILE.raids || []).filter(r => !rst.hidden.includes(r.id)).map(r => ({...r, custom: false}));
+  const file = baseRaids().filter(r => !rst.hidden.includes(r.id)).map(r => ({...r, custom: false}));
   const cust = (rst.custom || []).map(r => ({...r, custom: true}));
   const ord = {live: 0, soon: 1, ended: 2};
   return file.concat(cust).filter(r => DEXMAP.has(r.pid))
@@ -438,7 +553,8 @@ function allRaids() {
 }
 
 function raidCard({r, st}) {
-  const p = DEXMAP.get(r.pid);
+  const p0 = DEXMAP.get(r.pid);
+  const p = (r.types && r.types.length) ? {...p0, types: r.types} : p0;
   const ws = [];
   for (const a of TYPES) { const m = E(a, p.types); if (m > 1) ws.push([a, m]); }
   ws.sort((x, y) => y[1] - x[1]);
@@ -490,7 +606,13 @@ function renderRaids() {
       </div>
     </div>
     ${list.length ? list.map(raidCard).join('') : '<div class="msg">표시할 레이드가 없어요. 아래 일정 편집에서 추가하거나 "종료된 일정 보기"를 켜 보세요.</div>'}
-    <div class="small">일정 파일 갱신일 ${esc(RAIDFILE.updated || '없음')} · ${esc(RAIDFILE.source || '')}</div>
+    <div class="card">
+      <div class="small">${LIVE.loading ? '최신 레이드 목록을 불러오는 중…' : (LIVE.ok ? '✅ 자동 갱신됨 · ' + new Date(LIVE.at).toLocaleString('ko-KR') : (LIVE.err ? '⚠️ ' + esc(LIVE.err) : (LIVE.at ? '마지막 갱신 ' + new Date(LIVE.at).toLocaleString('ko-KR') : '아직 자동 갱신 전')))}</div>
+      <div class="small">자동 목록은 LeekDuck 정보를 모아 공개하는 ScrapedDuck 데이터예요. 날짜는 LeekDuck 이벤트 데이터(같이 받아와요)나 저장된 일정 파일과 겹치는 보스만 표시돼요. 예정 레이드도 거기서 가져와요. 지역 폼·메가는 받은 타입으로 계산해요.</div>
+      ${LIVE.unmatched.length ? `<div class="small">이름을 못 찾은 보스: ${esc(LIVE.unmatched.join(', '))} (일정 편집에서 직접 추가)</div>` : ''}
+      <button type="button" class="btn sec" id="liveRefresh" ${LIVE.loading ? 'disabled' : ''}>지금 새로고침</button>
+    </div>
+    <div class="small">저장된 일정 파일 갱신일 ${esc(RAIDFILE.updated || '없음')}</div>
     <details class="card" id="editBox">
       <summary>일정 편집</summary>
       <label class="toggle"><input type="checkbox" id="showEnded" ${rst.showEnded ? 'checked' : ''}> 종료된 일정도 보기</label>
@@ -514,6 +636,7 @@ $('raidBox').addEventListener('click', e => {
   if (wb) { pref.wx = pref.wx === wb.dataset.wx ? '' : wb.dataset.wx; savePref(); renderRaids(); render(); return; }
   const gb = e.target.closest('#modeSeg2 button');
   if (gb) { goMode = gb.dataset.go === '1'; pref.go = goMode; savePref(); syncMode(); shown = 30; render(); renderRaids(); return; }
+  if (e.target.id === 'liveRefresh') { fetchLive(); return; }
   if (e.target.id === 'rRestore') { rst.hidden = []; saveRst(); renderRaids(); return; }
   if (e.target.id === 'rAdd') {
     const nm = $('rName').value.trim(), msg = $('rMsg');
@@ -532,7 +655,7 @@ $('raidBox').addEventListener('click', e => {
   if (!card || !act) return;
   const id = card.dataset.rid;
   const item = allRaids().find(x => x.r.id === id);
-  if (act.dataset.act === 'open' && item) { setTab('1'); select(DEXMAP.get(item.r.pid)); window.scrollTo(0, 0); }
+  if (act.dataset.act === 'open' && item) { setTab('1'); select((item.r.types && item.r.types.length) ? {...DEXMAP.get(item.r.pid), types: item.r.types} : DEXMAP.get(item.r.pid)); window.scrollTo(0, 0); }
   if (act.dataset.act === 'hide') { rst.hidden.push(id); saveRst(); renderRaids(); }
   if (act.dataset.act === 'del') { rst.custom = rst.custom.filter(r => r.id !== id); saveRst(); renderRaids(); }
 });
@@ -564,7 +687,7 @@ function boot() {
     if ($('q').value) showSug(search($('q').value));
     renderOwn();
     render();
-    raidFileP.then(renderRaids);
+    raidFileP.then(() => { renderRaids(); fetchLive(); });
   }).catch(err => {
     $('status').innerHTML = '도감을 불러오지 못했어요 (' + esc(err.message) + ')<button class="btn sec" id="retry">다시 시도</button>';
     $('retry').onclick = boot;
